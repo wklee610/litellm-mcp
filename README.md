@@ -33,6 +33,9 @@ fetches `${LITELLM_URL}/openapi.json` during startup.
 - `LITELLM_URL`: LiteLLM proxy base URL, for example `http://localhost:4000`.
 - `LITELLM_MASTER_KEY`: LiteLLM master key or admin key.
 - `LITELLM_TIMEOUT_SECONDS`: Optional request timeout in seconds. Defaults to `30`.
+- `MCP_TRANSPORT`: MCP transport, either `stdio` (default) or `http`.
+- `MCP_HOST`: HTTP bind address. Defaults to `0.0.0.0`.
+- `MCP_PORT`: HTTP bind port. Defaults to `8000`.
 
 ## Usage
 
@@ -44,6 +47,18 @@ export LITELLM_MASTER_KEY=sk-...
 uv run litellm-mcp
 ```
 
+The default transport is stdio. To expose the server through FastMCP's
+Streamable HTTP transport instead:
+
+```bash
+export MCP_TRANSPORT=http
+export MCP_HOST=0.0.0.0
+export MCP_PORT=8000
+uv run litellm-mcp
+```
+
+Clients can then connect to `http://localhost:8000/mcp`.
+
 ### Using Docker
 
 ```bash
@@ -51,6 +66,16 @@ docker build -t litellm-mcp .
 docker run -i --rm \
   -e LITELLM_URL=http://host.docker.internal:4000 \
   -e LITELLM_MASTER_KEY=sk-... \
+  litellm-mcp
+```
+
+For Streamable HTTP:
+
+```bash
+docker run --rm -p 8000:8000 \
+  -e LITELLM_URL=http://host.docker.internal:4000 \
+  -e LITELLM_MASTER_KEY=sk-... \
+  -e MCP_TRANSPORT=http \
   litellm-mcp
 ```
 
@@ -78,7 +103,9 @@ docker run -i --rm \
 
 ## Tool Names
 
-Tool names are generated from LiteLLM OpenAPI `operationId` values.
+Tool names are generated from LiteLLM OpenAPI `operationId` values and are
+limited to 64 characters. A numeric suffix is added within that limit when
+shortening produces a duplicate name.
 
 Examples from LiteLLM v1.84.8:
 
