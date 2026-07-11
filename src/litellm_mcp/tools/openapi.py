@@ -13,6 +13,7 @@ from ..connections.litellm import get_litellm_client
 SUPPORTED_METHODS = {"get", "post", "put", "patch", "delete", "options"}
 BODY_PARAM = "request_body"
 HEADERS_PARAM = "request_headers"
+MAX_TOOL_NAME_LENGTH = 64
 
 OPENAPI_OPERATIONS: Dict[str, "OpenAPIOperation"] = {}
 
@@ -139,7 +140,11 @@ def build_operations(spec: Dict[str, Any]) -> List[OpenAPIOperation]:
                 continue
 
             operation_id = operation_spec.get("operationId") or operation_name(method, path)
-            tool_name = unique_name(safe_identifier(operation_id), used_tool_names)
+            tool_name = unique_name(
+                safe_identifier(operation_id),
+                used_tool_names,
+                max_length=MAX_TOOL_NAME_LENGTH,
+            )
             used_tool_names.add(tool_name)
             parameters = build_parameters(
                 path_parameters + operation_spec.get("parameters", [])
@@ -409,14 +414,31 @@ def safe_identifier(value: str) -> str:
     return identifier
 
 
-def unique_name(base_name: str, used_names: set) -> str:
-    if base_name not in used_names:
-        return base_name
+def unique_name(
+    base_name: str,
+    used_names: set,
+    max_length: Optional[int] = None,
+) -> str:
+    if max_length is not None and max_length < 1:
+        raise ValueError("max_length must be greater than zero")
+
+    candidate = base_name[:max_length]
+    if candidate not in used_names:
+        return candidate
 
     index = 2
-    while f"{base_name}_{index}" in used_names:
+    while True:
+        suffix = f"_{index}"
+        if max_length is not None:
+            if len(suffix) >= max_length:
+                raise ValueError("max_length is too small for a unique name")
+            candidate = f"{base_name[:max_length - len(suffix)]}{suffix}"
+        else:
+            candidate = f"{base_name}{suffix}"
+
+        if candidate not in used_names:
+            return candidate
         index += 1
-    return f"{base_name}_{index}"
 
 
 def strip_markdown_code_blocks(value: str) -> str:
