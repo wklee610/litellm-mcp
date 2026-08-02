@@ -1,5 +1,5 @@
 import base64
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -44,6 +44,7 @@ class LiteLLMClient:
         params: Optional[Dict[str, Any]] = None,
         json_data: Optional[Any] = None,
         data: Optional[Any] = None,
+        files: Optional[List[Tuple[str, Any]]] = None,
         headers: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         return self._request(
@@ -52,6 +53,7 @@ class LiteLLMClient:
             params=params,
             json_data=json_data,
             data=data,
+            files=files,
             headers=headers,
         )
 
@@ -62,6 +64,7 @@ class LiteLLMClient:
         params: Optional[Dict[str, Any]] = None,
         json_data: Optional[Any] = None,
         data: Optional[Any] = None,
+        files: Optional[List[Tuple[str, Any]]] = None,
         headers: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         clean_params = self._clean_params(params or {})
@@ -74,6 +77,7 @@ class LiteLLMClient:
                 params=clean_params,
                 json=json_data,
                 data=data,
+                files=files,
                 headers=clean_headers,
             )
         except httpx.HTTPError as exc:

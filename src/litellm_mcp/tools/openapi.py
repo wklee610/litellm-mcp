@@ -1,19 +1,37 @@
+import base64
+import binascii
 import inspect
+import json
 import keyword
+import logging
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 from fastmcp import FastMCP
 
+from ..configs.config import OpenAPIConfig, get_openapi_config
 from ..connections.litellm import get_litellm_client
 
 
-SUPPORTED_METHODS = {"get", "post", "put", "patch", "delete", "options"}
+SUPPORTED_METHODS = {
+    "get",
+    "post",
+    "put",
+    "patch",
+    "delete",
+    "options",
+    "head",
+    "trace",
+}
 BODY_PARAM = "request_body"
 HEADERS_PARAM = "request_headers"
 MAX_TOOL_NAME_LENGTH = 64
+MULTIPART_CONTENT_TYPE = "multipart/form-data"
+
+logger = logging.getLogger(__name__)
 
 OPENAPI_OPERATIONS: Dict[str, "OpenAPIOperation"] = {}
 
@@ -40,13 +58,13 @@ class OpenAPIOperation:
     request_body_required: bool
     request_content_type: Optional[str]
     request_body_description: str
+    request_body_schema: Dict[str, Any]
+    multipart_file_fields: Tuple[str, ...]
 
 
 def register_openapi_tools(mcp: FastMCP) -> int:
     """Register one FastMCP tool per LiteLLM OpenAPI operation."""
-    spec = get_litellm_client().get("/openapi.json")
-    if "paths" not in spec:
-        raise RuntimeError(f"Failed to load LiteLLM OpenAPI spec: {spec}")
+    spec = load_openapi_spec()
 
     operations = build_operations(spec)
     OPENAPI_OPERATIONS.clear()
@@ -59,6 +77,82 @@ def register_openapi_tools(mcp: FastMCP) -> int:
         mcp.tool()(make_openapi_tool(operation))
 
     return len(operations)
+
+
+def load_openapi_spec(
+    config: Optional[OpenAPIConfig] = None,
+) -> Dict[str, Any]:
+    config = config or get_openapi_config()
+    remote_error: Optional[Exception] = None
+
+    if config.source in {"auto", "remote"}:
+        try:
+            spec = get_litellm_client().get(config.url)
+            validated = validate_openapi_spec(spec, config, f"remote URL {config.url}")
+            logger.info(
+                "Loaded LiteLLM OpenAPI %s from %s",
+                get_openapi_version(validated),
+                config.url,
+            )
+            return validated
+        except (OSError, RuntimeError, ValueError) as exc:
+            remote_error = exc
+            if config.source == "remote":
+                raise RuntimeError(f"Failed to load remote OpenAPI spec: {exc}") from exc
+
+    if config.source in {"auto", "file"} and config.path:
+        if remote_error is not None:
+            logger.warning(
+                "Remote OpenAPI spec is unavailable (%s); falling back to %s",
+                remote_error,
+                config.path,
+            )
+        return load_openapi_file(config.path, config)
+
+    detail = f": {remote_error}" if remote_error is not None else ""
+    raise RuntimeError(
+        "Failed to load LiteLLM OpenAPI spec"
+        f"{detail}. Set LITELLM_OPENAPI_PATH to a version-pinned spec or "
+        "set LITELLM_OPENAPI_SOURCE=file."
+    )
+
+
+def load_openapi_file(path: str, config: OpenAPIConfig) -> Dict[str, Any]:
+    spec_path = Path(path).expanduser()
+    try:
+        with spec_path.open("r", encoding="utf-8") as spec_file:
+            spec = json.load(spec_file)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Failed to read OpenAPI spec file {spec_path}: {exc}") from exc
+
+    validated = validate_openapi_spec(spec, config, f"file {spec_path}")
+    logger.info(
+        "Loaded LiteLLM OpenAPI %s from %s",
+        get_openapi_version(validated),
+        spec_path,
+    )
+    return validated
+
+
+def validate_openapi_spec(
+    spec: Any,
+    config: OpenAPIConfig,
+    source: str,
+) -> Dict[str, Any]:
+    if not isinstance(spec, dict) or not isinstance(spec.get("paths"), dict):
+        raise RuntimeError(f"{source} did not return a valid OpenAPI document: {spec}")
+
+    version = get_openapi_version(spec)
+    if config.expected_version and version != config.expected_version:
+        raise RuntimeError(
+            f"OpenAPI version mismatch for {source}: expected "
+            f"{config.expected_version}, got {version}"
+        )
+    return spec
+
+
+def get_openapi_version(spec: Dict[str, Any]) -> str:
+    return str(spec.get("info", {}).get("version") or "unknown")
 
 
 def list_litellm_openapi_tools(
@@ -116,6 +210,8 @@ def get_litellm_openapi_tool(tool_name: str) -> Dict[str, Any]:
         "description": operation.description,
         "request_content_type": operation.request_content_type,
         "request_body_required": operation.request_body_required,
+        "request_body_schema": operation.request_body_schema,
+        "multipart_file_fields": list(operation.multipart_file_fields),
         "parameters": [
             {
                 "name": parameter.safe_name,
@@ -149,7 +245,10 @@ def build_operations(spec: Dict[str, Any]) -> List[OpenAPIOperation]:
             parameters = build_parameters(
                 path_parameters + operation_spec.get("parameters", [])
             )
-            content_type, body_description = get_request_body_details(operation_spec)
+            content_type, body_description, body_schema = get_request_body_details(
+                operation_spec,
+                spec,
+            )
             operations.append(
                 OpenAPIOperation(
                     tool_name=tool_name,
@@ -164,6 +263,8 @@ def build_operations(spec: Dict[str, Any]) -> List[OpenAPIOperation]:
                     ),
                     request_content_type=content_type,
                     request_body_description=body_description,
+                    request_body_schema=body_schema,
+                    multipart_file_fields=get_multipart_file_fields(body_schema),
                 )
             )
 
@@ -256,8 +357,22 @@ def call_openapi_operation(
 
     json_data = None
     data = None
+    files = None
     if request_body is not None:
-        if operation.request_content_type and "json" not in operation.request_content_type:
+        if operation.request_content_type == MULTIPART_CONTENT_TYPE:
+            try:
+                files = build_multipart_files(
+                    request_body,
+                    operation.multipart_file_fields,
+                )
+            except ValueError as exc:
+                return {
+                    "error": "Invalid multipart request body",
+                    "detail": str(exc),
+                }
+        elif operation.request_content_type == "application/x-www-form-urlencoded":
+            data = request_body
+        elif operation.request_content_type and "json" not in operation.request_content_type:
             data = request_body
             headers.setdefault("Content-Type", operation.request_content_type)
         else:
@@ -269,8 +384,74 @@ def call_openapi_operation(
         params=query_params,
         json_data=json_data,
         data=data,
+        files=files,
         headers=headers,
     )
+
+
+def build_multipart_files(
+    request_body: Any,
+    file_fields: Tuple[str, ...] = (),
+) -> List[Tuple[str, Any]]:
+    if not isinstance(request_body, dict):
+        raise ValueError("multipart request_body must be an object")
+
+    multipart_fields: List[Tuple[str, Any]] = []
+    for field_name, raw_value in request_body.items():
+        values = raw_value if isinstance(raw_value, list) else [raw_value]
+        for value in values:
+            if value is None:
+                continue
+            if field_name in file_fields or is_multipart_file(value):
+                multipart_fields.append(
+                    (field_name, decode_multipart_file(field_name, value))
+                )
+            else:
+                multipart_fields.append((field_name, (None, encode_form_value(value))))
+
+    return multipart_fields
+
+
+def is_multipart_file(value: Any) -> bool:
+    return isinstance(value, dict) and "content_base64" in value
+
+
+def decode_multipart_file(field_name: str, value: Any) -> Tuple[str, bytes, str]:
+    if not is_multipart_file(value):
+        raise ValueError(
+            f"multipart file field '{field_name}' must be an object containing "
+            "filename and content_base64"
+        )
+
+    encoded = value.get("content_base64")
+    if not isinstance(encoded, str):
+        raise ValueError(
+            f"multipart file field '{field_name}'.content_base64 must be a string"
+        )
+
+    try:
+        content = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(
+            f"multipart file field '{field_name}' contains invalid base64"
+        ) from exc
+
+    filename = value.get("filename") or field_name
+    content_type = value.get("content_type") or "application/octet-stream"
+    if not isinstance(filename, str) or not isinstance(content_type, str):
+        raise ValueError(
+            f"multipart file field '{field_name}' filename and content_type "
+            "must be strings"
+        )
+    return filename, content, content_type
+
+
+def encode_form_value(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (dict, list, bool)):
+        return json.dumps(value, separators=(",", ":"))
+    return str(value)
 
 
 def build_tool_signature(operation: OpenAPIOperation) -> inspect.Signature:
@@ -287,7 +468,7 @@ def build_tool_signature(operation: OpenAPIOperation) -> inspect.Signature:
                 BODY_PARAM,
                 inspect.Parameter.KEYWORD_ONLY,
                 default=inspect.Parameter.empty,
-                annotation=Any,
+                annotation=request_body_annotation(operation),
             )
         )
 
@@ -300,7 +481,7 @@ def build_tool_signature(operation: OpenAPIOperation) -> inspect.Signature:
                 BODY_PARAM,
                 inspect.Parameter.KEYWORD_ONLY,
                 default=None,
-                annotation=Any,
+                annotation=request_body_annotation(operation),
             )
         )
 
@@ -333,7 +514,7 @@ def build_tool_annotations(operation: OpenAPIOperation) -> Dict[str, Any]:
         parameter.safe_name: parameter.annotation for parameter in operation.parameters
     }
     if operation.request_content_type:
-        annotations[BODY_PARAM] = Any
+        annotations[BODY_PARAM] = request_body_annotation(operation)
     annotations[HEADERS_PARAM] = Optional[Dict[str, str]]
     annotations["return"] = Dict[str, Any]
     return annotations
@@ -357,14 +538,28 @@ def build_tool_doc(operation: OpenAPIOperation) -> str:
             ]
         )
 
+    if operation.multipart_file_fields:
+        fields = ", ".join(operation.multipart_file_fields)
+        lines.extend(
+            [
+                "",
+                f"Multipart file fields: {fields}.",
+                "Encode each file as an object with filename, content_base64, "
+                "and optional content_type.",
+            ]
+        )
+
     return "\n".join(line for line in lines if line is not None)
 
 
-def get_request_body_details(operation_spec: Dict[str, Any]) -> Tuple[Optional[str], str]:
+def get_request_body_details(
+    operation_spec: Dict[str, Any],
+    spec: Optional[Dict[str, Any]] = None,
+) -> Tuple[Optional[str], str, Dict[str, Any]]:
     request_body = operation_spec.get("requestBody") or {}
     content = request_body.get("content") or {}
     if not content:
-        return None, request_body.get("description") or ""
+        return None, request_body.get("description") or "", {}
 
     preferred_types = [
         "application/json",
@@ -374,9 +569,61 @@ def get_request_body_details(operation_spec: Dict[str, Any]) -> Tuple[Optional[s
     ]
     for content_type in preferred_types:
         if content_type in content:
-            return content_type, request_body.get("description") or ""
+            schema = resolve_schema(content[content_type].get("schema") or {}, spec)
+            return content_type, request_body.get("description") or "", schema
 
-    return next(iter(content)), request_body.get("description") or ""
+    content_type = next(iter(content))
+    schema = resolve_schema(content[content_type].get("schema") or {}, spec)
+    return content_type, request_body.get("description") or "", schema
+
+
+def resolve_schema(
+    schema: Dict[str, Any],
+    spec: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    reference = schema.get("$ref")
+    if not reference or spec is None or not reference.startswith("#/"):
+        return schema
+
+    resolved: Any = spec
+    try:
+        for part in reference[2:].split("/"):
+            key = part.replace("~1", "/").replace("~0", "~")
+            resolved = resolved[key]
+    except (KeyError, TypeError):
+        return schema
+    return resolved if isinstance(resolved, dict) else schema
+
+
+def get_multipart_file_fields(schema: Dict[str, Any]) -> Tuple[str, ...]:
+    properties = schema.get("properties") or {}
+    return tuple(
+        name
+        for name, property_schema in properties.items()
+        if isinstance(property_schema, dict) and is_binary_schema(property_schema)
+    )
+
+
+def is_binary_schema(schema: Dict[str, Any]) -> bool:
+    if schema.get("format") == "binary" or schema.get("contentMediaType"):
+        return True
+    items = schema.get("items")
+    if isinstance(items, dict) and is_binary_schema(items):
+        return True
+    for variant_key in ("anyOf", "oneOf", "allOf"):
+        variants = schema.get(variant_key) or []
+        if any(
+            isinstance(variant, dict) and is_binary_schema(variant)
+            for variant in variants
+        ):
+            return True
+    return False
+
+
+def request_body_annotation(operation: OpenAPIOperation) -> Any:
+    if operation.request_content_type == MULTIPART_CONTENT_TYPE:
+        return Dict[str, Any]
+    return Any
 
 
 def schema_to_annotation(schema: Dict[str, Any]) -> Any:
