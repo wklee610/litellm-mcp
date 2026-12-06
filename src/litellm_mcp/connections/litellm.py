@@ -46,6 +46,7 @@ class LiteLLMClient:
         data: Optional[Any] = None,
         files: Optional[List[Tuple[str, Any]]] = None,
         headers: Optional[Dict[str, str]] = None,
+        content: Optional[bytes] = None,
     ) -> Dict[str, Any]:
         return self._request(
             method,
@@ -55,6 +56,7 @@ class LiteLLMClient:
             data=data,
             files=files,
             headers=headers,
+            content=content,
         )
 
     def _request(
@@ -66,6 +68,7 @@ class LiteLLMClient:
         data: Optional[Any] = None,
         files: Optional[List[Tuple[str, Any]]] = None,
         headers: Optional[Dict[str, str]] = None,
+        content: Optional[bytes] = None,
     ) -> Dict[str, Any]:
         clean_params = self._clean_params(params or {})
         clean_headers = self._clean_params(headers or {})
@@ -79,6 +82,7 @@ class LiteLLMClient:
                 data=data,
                 files=files,
                 headers=clean_headers,
+                content=content,
             )
         except httpx.HTTPError as exc:
             return {

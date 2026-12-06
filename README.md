@@ -1,11 +1,11 @@
 # LiteLLM MCP Server
 
 An MCP server for LiteLLM operations. At startup it reads the LiteLLM proxy
-OpenAPI document and registers one FastMCP tool per LiteLLM endpoint.
+OpenAPI document and registers one FastMCP tool per HTTP operation.
 
 ## Features
 
-- **Full LiteLLM API coverage**: Registers GET, POST, PUT, PATCH, DELETE,
+- **HTTP operation discovery**: Registers GET, POST, PUT, PATCH, DELETE,
   OPTIONS, HEAD, and TRACE operations from the OpenAPI document.
 - **Version-aware tools**: Tool names come from LiteLLM `operationId` values, so
   the exposed tools follow the running LiteLLM version.
@@ -118,26 +118,28 @@ the default `LITELLM_OPENAPI_SOURCE=auto` continues to work without a snapshot.
 Use a snapshot when the OpenAPI JSON route itself is unavailable or policy
 forbids requesting it.
 
-#### 1. Generate a Version-Pinned Snapshot
+#### 1. Select or Generate a Version-Pinned Snapshot
 
-Generate the document from the exact LiteLLM release deployed in production.
-The exporter checks both the installed package version and OpenAPI
-`info.version`. For LiteLLM 1.94.0, run this from the repository root:
+For a standard 1.112.2 proxy, use the repository's
+[included snapshot](openapi/litellm-1.112.2.json) directly in step 2.
+If your deployment customizes routes, use its own OpenAPI document. To
+regenerate the standard snapshot from the pinned PyPI package, run the
+following from the repository root. The exporter checks the package version
+and the document's `info.version`.
 
 ```bash
 mkdir -p openapi
 
-LITELLM_MASTER_KEY=sk-schema-export \
+PYTHONHASHSEED=0 \
 LITELLM_LOCAL_MODEL_COST_MAP=True \
-uv run --with 'litellm[proxy]==1.94.0' \
+uv run --isolated --no-project --python 3.12 --with 'litellm[proxy]==1.112.2' \
   python scripts/export_openapi.py \
-  --expected-version 1.94.0 \
-  --output openapi/litellm-1.94.0.json
+  --expected-version 1.112.2 \
+  --output openapi/litellm-1.112.2.json
 ```
 
-`sk-schema-export` is a placeholder needed while importing the LiteLLM proxy;
-the export does not send an LLM request. `LITELLM_LOCAL_MODEL_COST_MAP=True`
-keeps schema generation independent of a remote model-cost-map download.
+The exporter builds the schema locally. `LITELLM_LOCAL_MODEL_COST_MAP=True`
+uses the release's bundled model cost map.
 
 Regenerate the snapshot whenever the deployed LiteLLM version changes. Review
 and distribute the JSON as a build artifact; do not generate it dynamically in
@@ -151,8 +153,8 @@ For a local process, `LITELLM_OPENAPI_PATH` must be a path on the host:
 export LITELLM_URL=http://localhost:4000
 export LITELLM_MASTER_KEY=sk-...
 export LITELLM_OPENAPI_SOURCE=file
-export LITELLM_OPENAPI_PATH="$PWD/openapi/litellm-1.94.0.json"
-export LITELLM_OPENAPI_VERSION=1.94.0
+export LITELLM_OPENAPI_PATH="$PWD/openapi/litellm-1.112.2.json"
+export LITELLM_OPENAPI_VERSION=1.112.2
 uv run litellm-mcp
 ```
 
@@ -191,18 +193,17 @@ For a proxy with OpenAPI disabled, mount the snapshot read-only:
 
 ```bash
 docker run --rm -p 8000:8000 \
-  -v ./litellm-1.94.0-openapi.json:/app/specs/openapi.json:ro \
+  -v ./openapi/litellm-1.112.2.json:/app/specs/openapi.json:ro \
   -e LITELLM_URL=http://host.docker.internal:4000 \
   -e LITELLM_MASTER_KEY=sk-... \
   -e LITELLM_OPENAPI_SOURCE=file \
   -e LITELLM_OPENAPI_PATH=/app/specs/openapi.json \
-  -e LITELLM_OPENAPI_VERSION=1.94.0 \
+  -e LITELLM_OPENAPI_VERSION=1.112.2 \
   -e MCP_TRANSPORT=http \
   litellm-mcp
 ```
 
-The path assigned to `LITELLM_OPENAPI_PATH` above is the path **inside the MCP
-container**. The left side of `-v` is the host path and the right side is the
+The path assigned to `LITELLM_OPENAPI_PATH` above is the path **inside the MCP container**. The left side of `-v` is the host path and the right side is the
 container path.
 
 For Docker Compose, configure `NO_OPENAPI` on the LiteLLM service and the
@@ -212,7 +213,7 @@ service:
 ```yaml
 services:
   litellm:
-    image: litellm/litellm:v1.94.0
+    image: litellm/litellm:v1.112.2
     environment:
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
       NO_OPENAPI: "true"
@@ -226,20 +227,18 @@ services:
       LITELLM_URL: http://litellm:4000
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
       LITELLM_OPENAPI_SOURCE: file
-      LITELLM_OPENAPI_PATH: /app/specs/litellm-1.94.0.json
-      LITELLM_OPENAPI_VERSION: "1.94.0"
+      LITELLM_OPENAPI_PATH: /app/specs/litellm-1.112.2.json
+      LITELLM_OPENAPI_VERSION: "1.112.2"
       MCP_TRANSPORT: http
       MCP_HOST: 0.0.0.0
       MCP_PORT: "8000"
     volumes:
-      - ./openapi/litellm-1.94.0.json:/app/specs/litellm-1.94.0.json:ro
+      - ./openapi/litellm-1.112.2.json:/app/specs/litellm-1.112.2.json:ro
     ports:
       - "8000:8000"
 ```
 
-Do not pair a 1.94.0 snapshot with a different LiteLLM package or image, such
-as 1.90.3. The MCP server can validate the snapshot version but cannot prove
-the version of a live proxy whose discovery endpoint is disabled.
+Keep the snapshot version and the deployed LiteLLM image tag in sync. File mode checks the version embedded in the snapshot.
 
 #### Verifying a Closed-OpenAPI Deployment
 
@@ -248,15 +247,37 @@ server loaded the mounted fallback:
 
 ```bash
 # Expected: 404 from LiteLLM when NO_OPENAPI=true
-curl -i http://localhost:4000/openapi.json
+docker compose exec litellm python -c \
+  "import httpx; print(httpx.get('http://127.0.0.1:4000/openapi.json').status_code)"
 
 # Expected MCP log messages include the loaded version and operation count
 docker compose logs mcp
 ```
 
-For LiteLLM 1.94.0, the unfiltered specification contains 539 paths and 739
-operations. litellm-mcp registers those 739 endpoint tools plus two discovery
-helpers. The exact count can differ for another LiteLLM version.
+The standard 1.112.2 snapshot contains 808 paths and 1,106 OpenAPI operations.
+Nine GET entries describe WebSocket upgrades with a single HTTP 101 response.
+The bridge skips those entries and exposes **1,097 HTTP tools plus two discovery
+helpers**. The catalog reflects the loaded document on each MCP server start.
+
+### Upgrading from LiteLLM 1.94.0 to 1.112.2
+
+Comparing HTTP method and path across the two default snapshots yields 364 added
+HTTP operations and two removed ones. The two removed tools called
+`GET /v1/a2a/discover` and `POST /usage/ai/chat`. The raw OpenAPI diff also
+includes five new WebSocket entries. Clients of the previous bridge may have
+cached four older WebSocket entries that this bridge now skips.
+
+New MCP operations include session listing and deletion (`/v1/mcp/sessions`),
+server import (`/v1/mcp/server/import`), pinning a server's tools, and managing
+per-user environment variables. The proxy also publishes aggregate and proxy
+routes at `/mcp` and `/mcp/proxy`. Their POST tools accept a JSON-RPC message
+as `request_body`. For an interactive MCP session, connect an MCP client to
+the LiteLLM gateway directly to handle its session headers and event stream.
+
+Six retained HTTP operations have new tool names because their upstream
+operation IDs changed. They are `GET /v1beta/agents` and the five methods on
+`/openai_passthrough/{endpoint}`. Refresh your client's tool list after restarting
+the bridge, and update any saved calls to those tools.
 
 ### Claude Desktop Configuration
 
@@ -286,11 +307,13 @@ Tool names are generated from LiteLLM OpenAPI `operationId` values and are
 limited to 64 characters. A numeric suffix is added within that limit when
 shortening produces a duplicate name.
 
-Examples from LiteLLM v1.94.0:
+Examples from LiteLLM v1.112.2:
 
 | LiteLLM Endpoint | MCP Tool |
 |------------------|----------|
 | `GET /health/readiness` | `health_readiness_health_readiness_get` |
+| `GET /v1/mcp/sessions` | `get_mcp_gateway_sessions_v1_mcp_sessions_get` |
+| `POST /v1/mcp/server/import` | `import_mcp_servers_v1_mcp_server_import_post` |
 | `GET /key/list` | `list_keys_key_list_get` |
 | `GET /key/info` | `info_key_fn_key_info_get` |
 | `GET /spend/logs/v2` | `ui_view_spend_logs_spend_logs_v2_get` |
@@ -321,6 +344,10 @@ file field as a base64 object inside `request_body`:
 
 Non-file fields remain ordinary JSON values. The server generates the multipart
 boundary and Content-Type header; callers should not supply either manually.
+
+For a raw protobuf `POST /cursor-cli/{endpoint}`, pass a base64 string as
+`request_body`. For the two `/realtime/translations/calls` routes, pass the SDP
+offer as a string. Both formats are sent as raw HTTP request bodies.
 
 ## Streaming Semantics
 

@@ -30,6 +30,13 @@ BODY_PARAM = "request_body"
 HEADERS_PARAM = "request_headers"
 MAX_TOOL_NAME_LENGTH = 64
 MULTIPART_CONTENT_TYPE = "multipart/form-data"
+MCP_STREAMABLE_PATHS = {
+    "/mcp",
+    "/mcp/proxy",
+    "/toolset/{toolset_name}/mcp",
+    "/{mcp_server_name}/mcp",
+}
+MCP_REST_CALL_PATH = "/mcp-rest/tools/call"
 
 logger = logging.getLogger(__name__)
 
@@ -234,6 +241,16 @@ def build_operations(spec: Dict[str, Any]) -> List[OpenAPIOperation]:
         for method, operation_spec in path_item.items():
             if method.lower() not in SUPPORTED_METHODS or not isinstance(operation_spec, dict):
                 continue
+            # LiteLLM documents WebSocket handshakes as GETs returning only 101.
+            if (
+                method.lower() == "get"
+                and "WebSocket" in operation_spec.get("tags", [])
+                and set(operation_spec.get("responses", {})) == {"101"}
+            ):
+                continue
+
+            if method.lower() == "post" and "requestBody" not in operation_spec:
+                operation_spec = with_mcp_request_body(path, operation_spec)
 
             operation_id = operation_spec.get("operationId") or operation_name(method, path)
             tool_name = unique_name(
@@ -269,6 +286,46 @@ def build_operations(spec: Dict[str, Any]) -> List[OpenAPIOperation]:
             )
 
     return operations
+
+
+def with_mcp_request_body(path: str, operation_spec: Dict[str, Any]) -> Dict[str, Any]:
+    # These handlers read the ASGI request directly, so FastAPI omits their body.
+    required = True
+    if path in MCP_STREAMABLE_PATHS:
+        schema = {
+            "type": "object",
+            "required": ["jsonrpc"],
+            "properties": {"jsonrpc": {"type": "string", "const": "2.0"}},
+        }
+        description = "Send one JSON-RPC 2.0 message in request_body."
+    elif path == MCP_REST_CALL_PATH:
+        schema = {
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "name": {"type": "string"},
+                "arguments": {"type": "object"},
+                "server_id": {"type": "string"},
+            },
+        }
+        description = (
+            "Pass the tool name, server_id and arguments in request_body. "
+            "Virtual tools may omit server_id."
+        )
+    elif path in {"/register", "/{mcp_server_name}/register"}:
+        schema = {"type": "object"}
+        description = "Optional OAuth client metadata, including client_name and redirect_uris."
+        required = False
+    else:
+        return operation_spec
+    return {
+        **operation_spec,
+        "requestBody": {
+            "required": required,
+            "description": description,
+            "content": {"application/json": {"schema": schema}},
+        },
+    }
 
 
 def build_parameters(raw_parameters: List[Dict[str, Any]]) -> List[OpenAPIParameter]:
@@ -348,6 +405,10 @@ def call_openapi_operation(
     if request_headers:
         headers.update({str(key): str(value) for key, value in request_headers.items()})
 
+    if operation.method == "POST" and operation.path in MCP_STREAMABLE_PATHS:
+        if not any(name.lower() == "accept" for name in headers):
+            headers["Accept"] = "application/json, text/event-stream"
+
     request_body = kwargs.pop(BODY_PARAM, None)
     if operation.request_body_required and request_body is None:
         return {"error": f"Missing required parameter: {BODY_PARAM}"}
@@ -358,6 +419,7 @@ def call_openapi_operation(
     json_data = None
     data = None
     files = None
+    content = None
     if request_body is not None:
         if operation.request_content_type == MULTIPART_CONTENT_TYPE:
             try:
@@ -373,8 +435,21 @@ def call_openapi_operation(
         elif operation.request_content_type == "application/x-www-form-urlencoded":
             data = request_body
         elif operation.request_content_type and "json" not in operation.request_content_type:
-            data = request_body
-            headers.setdefault("Content-Type", operation.request_content_type)
+            if operation.request_body_schema.get("format") == "binary":
+                if not isinstance(request_body, str):
+                    return {"error": "Binary request_body must be a base64 string"}
+                try:
+                    content = base64.b64decode(request_body, validate=True)
+                except (ValueError, binascii.Error):
+                    return {"error": "Invalid base64 string in binary request_body"}
+            elif operation.request_content_type == "application/sdp":
+                if not isinstance(request_body, str):
+                    return {"error": "SDP request_body must be a string"}
+                content = request_body.encode("utf-8")
+            else:
+                data = request_body
+            if not any(key.lower() == "content-type" for key in headers):
+                headers["Content-Type"] = operation.request_content_type
         else:
             json_data = request_body
 
@@ -386,6 +461,7 @@ def call_openapi_operation(
         data=data,
         files=files,
         headers=headers,
+        content=content,
     )
 
 
@@ -537,6 +613,10 @@ def build_tool_doc(operation: OpenAPIOperation) -> str:
                 f"Request body content type: {operation.request_content_type}.",
             ]
         )
+        if operation.request_body_description:
+            lines.append(operation.request_body_description)
+        if operation.request_body_schema.get("format") == "binary":
+            lines.append("Pass the binary request_body as a base64-encoded string.")
 
     if operation.multipart_file_fields:
         fields = ", ".join(operation.multipart_file_fields)
@@ -623,6 +703,11 @@ def is_binary_schema(schema: Dict[str, Any]) -> bool:
 def request_body_annotation(operation: OpenAPIOperation) -> Any:
     if operation.request_content_type == MULTIPART_CONTENT_TYPE:
         return Dict[str, Any]
+    if (
+        operation.request_body_schema.get("format") == "binary"
+        or operation.request_content_type == "application/sdp"
+    ):
+        return str
     return Any
 
 
